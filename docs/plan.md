@@ -1,0 +1,26 @@
+# Delivery plan · 21 December 2026 to 1 January 2027
+
+The target is a working, documented API by 30 December. Reserve 31 December for a short recording and 1 January for final submission. Dates are in India Standard Time.
+
+| Date | Work | How to verify |
+| --- | --- | --- |
+| 21 Dec · complete | Set up Python and SQLite, versioned templates, queue storage, migrations, indexes and audit history. | Apply migrations twice, run the three-channel demo and pass the storage tests. |
+| 22 Dec | Build the REST API foundation with authentication, a consistent error format and OpenAPI generation. | Compare a valid request with a missing credential and a malformed request. Verify the authenticated actor reaches the database. |
+| 23 Dec | Add template creation, version lookup, rendering and pagination. | Render an order confirmation. Reject invalid placeholders and duplicate versions. Check a second page. |
+| 24 Dec | Add notification submission, paginated listing and a status endpoint. | Return HTTP 202 with a job ID and read its queued state. Reject bad recipients and mismatched channels. |
+| 25 Dec | Implement a worker with atomic claims, lease recovery and a local test provider. | Run two workers against one due job. Verify one claim and recover a simulated abandoned lease. |
+| 26 Dec | Connect email, SMS and WhatsApp delivery adapters to the worker. Use sandbox or simulated delivery for the demo. | Verify rendered content and provider responses for all channels. Label simulated deliveries explicitly. |
+| 27 Dec | Add capped exponential backoff and classify temporary and permanent errors. | Simulate timeouts and verify increasing delays. Ensure jobs cannot run before their scheduled time. |
+| 28 Dec | Enforce separate rate limits per channel across workers. | Saturate SMS and confirm email and WhatsApp continue. Rate deferral must not consume a delivery attempt. |
+| 29 Dec | Add dead-letter handling, authorized history access and failure filters. | Verify exhausted and permanent failures stop. Check actor, UTC time and before/after values for each transition. |
+| 30 Dec | Finish integration tests and document every route with schemas, errors, pagination and authentication. | Run from a fresh checkout, compare all routes with the OpenAPI file and exercise the examples. |
+| 31 Dec | Record a short API walkthrough and review submission materials. | Show a template, a queued job, status, retry, throttling, a dead letter and audit history. Hide credentials and use fictional recipients. |
+| 1 Jan · due | Submit the GitHub repository link, API documentation link or file and short recording. | Verify reviewer access to all three items and retain the submission receipt. |
+
+## Daily worksheet · 21 December
+
+Designed and implemented the database schema for a notification dispatch service. Added versioned templates, indexed queue storage and automatic audit records for notification state changes. Tested migrations, invalid data, retry limits and rollback using temporary SQLite databases.
+
+**Technologies used**
+
+Python, SQLite, SQL, unittest, Git, GitHub

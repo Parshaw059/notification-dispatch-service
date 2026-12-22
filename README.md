@@ -1,22 +1,58 @@
 # Notification Dispatch Service
 
-A queue-backed service for an ethnic-wear store. The first milestone stores order notifications for email, SMS and WhatsApp and records the history of each job.
+An order notification service for an ethnic-wear store. The API stores immutable message templates for email, SMS and WhatsApp. Notification delivery, retries and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
 
-**21 December 2026 · Data layer complete**
+## Run locally on macOS or Linux
 
-The local demo queues three fictional order confirmations. It sends no messages. API routes, provider integrations, worker scheduling and rate enforcement are planned in the [daily delivery plan](docs/plan.md).
-
-## Run locally
-
-Use Python 3.11+ with SQLite 3.38+ and JSON support. This milestone uses the standard library only. From the project root on macOS or Linux, run
+Use Python 3.11+ with SQLite 3.38+ and JSON support. Run these commands from the repository root in one terminal.
 
 ```bash
-python3 -m dispatch migrate
-python3 -m dispatch demo
-python3 -m unittest discover -v
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m dispatch migrate
+python -m unittest discover -v
+export DISPATCH_ACTOR='client:store'
+export DISPATCH_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python -m uvicorn dispatch.api:create_app --factory --host 127.0.0.1 --port 8000 &
+server_pid=$!
 ```
 
-The first command creates `dispatch.sqlite3`. Run it again to check that no migration is pending. To choose another file, use `python3 -m dispatch migrate --db sample.sqlite3`. The demo uses a separate in-memory database. Expect three IDs, each with a first event showing a null previous state, a queued current state, a UTC timestamp and an actor.
+Wait for startup, then use the same terminal for the examples below. The CLI creates `dispatch.sqlite3` and checks existing migration checksums on subsequent runs. For a custom path, set `DISPATCH_DB` before startup and run `python -m dispatch migrate --db "$DISPATCH_DB"` on that path.
+
+## Try the API
+
+[OpenAPI file](docs/openapi.json) · [Local Swagger UI](http://127.0.0.1:8000/docs) · [Local JSON schema](http://127.0.0.1:8000/openapi.json)
+
+| Method | Path | Authentication | Result |
+| --- | --- | --- | --- |
+| GET | `/health` | Public | 200 if the API process is running |
+| POST | `/v1/templates` | Bearer token | 201 with the stored template and a Location header |
+| GET | `/v1/templates/{template_id}` | Bearer token | 200 with one template, or 404 for an unknown ID |
+
+```bash
+base=http://127.0.0.1:8000
+curl -i "$base/health"
+curl -i "$base/v1/templates/1"
+curl -i -X POST "$base/v1/templates" \
+  -H "Authorization: Bearer $DISPATCH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"order_confirmed","channel":"email","version":1,"body":"Order {order_id} confirmed."}'
+# Use the returned Location path if your ID differs.
+curl -i -H "Authorization: Bearer $DISPATCH_TOKEN" "$base/v1/templates/1"
+kill "$server_pid"
+unset DISPATCH_TOKEN
+```
+
+The unauthenticated request returns 401. Repeating the POST returns 409. The server rejects unsupported channels, blank messages, non-positive versions and unexpected fields with 422. A validation error has this format.
+
+```json
+{"error":{"code":"validation_error","message":"Check the request fields.","issues":[{"field":"body.version","reason":"Input should be greater than or equal to 1"}]}}
+```
+
+A single configured bearer token represents one service client. Keep it private and use a distinct identity per client when adding multi-client support. The server takes the author from `DISPATCH_ACTOR`. A client cannot set it through the JSON payload. The API will not start without both settings. The local demo binds to loopback. Keep tokens out of recordings and Git.
+
+To refresh the contract after editing routes, run `python -m dispatch.export_schema > docs/openapi.json`. The tests compare this file with the live schema. Use `python -m dispatch demo` for a separate, in-memory queue example. It sends no messages.
 
 ## Storage design
 
@@ -33,10 +69,10 @@ Indexes support the next due job per channel, expired leases, status lists, temp
 
 ## Audit boundaries
 
-Open connections through `dispatch.db.connect` with a trusted actor. The future API must derive this identity from authentication. Each event captures the old and new status, attempt count, due time, lease expiry and error code. Only short non-sensitive error codes belong in this field. Recipient addresses and template variables stay in the original immutable job. Template versions keep the author and creation time.
+Open connections through `dispatch.db.connect` with a trusted actor. The API maps a validated bearer token to its configured client identity. Each event captures the old and new status, attempt count, due time, lease expiry and error code. Only short non-sensitive error codes belong in this field. Recipient addresses and template variables stay in the original immutable job. Template versions keep the author and creation time.
 
 Application connections reject manual event inserts. Database triggers reject event edits and deletions. Anyone with administrative control over the SQLite file can change the schema, so protect the database separately. Use fictional data for development and keep database files and credentials out of Git.
 
 ## Checks
 
-The test suite uses temporary databases. It exercises all three channels, version pinning, foreign keys, migration failure and drift, state transitions, retry exhaustion, audit integrity, transaction rollback and the due-job index. Worker transitions are simulated in SQL.
+The test suite uses temporary databases. API tests cover authentication, authorship, validation, duplicate rejection, error handling and schema consistency. It exercises all three channels, version pinning, foreign keys, migration failure and drift, state transitions, retry exhaustion, audit integrity, transaction rollback and the due-job index. Worker transitions are simulated in SQL.

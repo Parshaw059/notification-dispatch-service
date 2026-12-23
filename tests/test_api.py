@@ -119,3 +119,108 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.client.post("/v1/templates", json=TEMPLATE, headers=self.auth)
                 self.error(result, status, code)
                 self.assertNotIn("private detail", result.text)
+
+    async def publish_example(self, **changes):
+        result = await self.client.post("/v1/templates", json={**TEMPLATE, **changes},
+                                        headers=self.auth)
+        self.assertEqual(result.status_code, 201, result.text)
+        return result.json()
+
+    async def test_template_routes_require_authentication(self):
+        lookup = "/v1/templates/lookup?name=order_confirmed&channel=email&version=1"
+        for result in (await self.client.get("/v1/templates"),
+                       await self.client.get(lookup),
+                       await self.client.post("/v1/templates/1/render", json={"variables": {}})):
+            self.error(result, 401, "unauthorized")
+
+    async def test_lookup_distinguishes_name_channel_and_version(self):
+        records = [await self.publish_example(),
+                   await self.publish_example(version=2, body="Updated {order_id}"),
+                   await self.publish_example(channel="sms"),
+                   await self.publish_example(name="order_shipped")]
+        for record in records:
+            params = {key: record[key] for key in ("name", "channel", "version")}
+            result = await self.client.get("/v1/templates/lookup", params=params, headers=self.auth)
+            self.assertEqual(result.json(), record)
+        missing = await self.client.get("/v1/templates/lookup", headers=self.auth,
+                                        params={**params, "version": 2})
+        self.error(missing, 404, "not_found")
+
+    async def test_render_multichannel_without_queueing_or_editing(self):
+        for channel in ("email", "sms", "whatsapp"):
+            record = await self.publish_example(channel=channel,
+                                                body="Hi {name}, order {order_id} confirmed.")
+            path = "/v1/templates/" + str(record["id"])
+            data = {"variables": {"name": "મીરા", "order_id": "ORD-12"}}
+            result = await self.client.post(path + "/render", headers=self.auth, json=data)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json(), {"template_id": record["id"], "channel": channel,
+                                             "version": 1, "text": "Hi મીરા, order ORD-12 confirmed."})
+            self.assertEqual((await self.client.get(path, headers=self.auth)).json(), record)
+        with connect(self.path, "reviewer") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM notifications").fetchone()[0], 0)
+
+    async def test_literal_braces_repeated_fields_and_single_pass(self):
+        await self.publish_example(body="{{store}} {id} {id} {item}")
+        result = await self.client.post("/v1/templates/1/render", headers=self.auth,
+                                        json={"variables": {"id": "{item}", "item": "kurta"}})
+        self.assertEqual(result.json()["text"], "{store} {item} {item} kurta")
+
+    async def test_static_template_and_unknown_id(self):
+        await self.publish_example(body="Sale ends today!")
+        for key in (1, 2):
+            result = await self.client.post(f"/v1/templates/{key}/render", headers=self.auth,
+                                            json={"variables": {}})
+            if key == 1:
+                self.assertEqual(result.json()["text"], "Sale ends today!")
+            else:
+                self.error(result, 404, "not_found")
+
+    async def test_invalid_placeholders_are_rejected_before_storage(self):
+        for body in ("Bad {", "order}", "{}", "{a.b}", "{a[0]}", "{price:02}", "{name!r}",
+                     "{0}", "{bad name}", "".join("{a%d}" % x for x in range(65))):
+            with self.subTest(body=body):
+                result = await self.client.post("/v1/templates", headers=self.auth,
+                                                json={**TEMPLATE, "body": body})
+                self.error(result, 422, "validation_error")
+                self.assertEqual(result.json()["error"]["issues"][0]["field"], "body.body")
+        self.assertEqual((await self.publish_example())["id"], 1)
+
+    async def test_render_rejects_missing_extra_and_invalid_values(self):
+        await self.publish_example()
+        for variables in ({}, {"order_id": "private", "extra": "private"},
+                          {"order_id": 1}, {"order_id": ""}, {"order_id": "x" * 1025}):
+            result = await self.client.post("/v1/templates/1/render", headers=self.auth,
+                                            json={"variables": variables})
+            self.error(result, 422, "validation_error")
+            self.assertNotIn("private", result.text)
+
+    async def test_expanded_output_limit(self):
+        await self.publish_example(body="{item}" * 17)
+        result = await self.client.post("/v1/templates/1/render", headers=self.auth,
+                                        json={"variables": {"item": "x" * 1024}})
+        self.error(result, 422, "validation_error")
+
+    async def test_template_pages_are_stable_and_filtered(self):
+        one = await self.publish_example()
+        await self.publish_example(channel="sms")
+        two = await self.publish_example(version=2)
+        await self.publish_example(name="order_shipped")
+        params = {"channel": "email", "name": "order_confirmed", "page_size": 1}
+        for page, expected in [(1, [one]), (2, [two]), (3, [])]:
+            result = await self.client.get("/v1/templates", params={**params, "page": page},
+                                           headers=self.auth)
+            self.assertEqual(result.json(), {"items": expected, "page": page, "page_size": 1,
+                                             "total": 2, "has_next": page == 1})
+            if page == 1:
+                await self.publish_example(channel="whatsapp")
+        listing = (await self.client.get("/v1/templates", headers=self.auth)).json()
+        self.assertEqual([item["id"] for item in listing["items"]], [1, 2, 3, 4, 5])
+        self.assertEqual(listing["page_size"], 20)
+
+    async def test_invalid_pagination_and_lookup(self):
+        for query in ("?page=0", "?page_size=101", "?page_size=0", "?channel=push",
+                      "?name=Bad", "/lookup?name=foo&channel=sms",
+                      "/lookup?name=foo&channel=sms&version=0"):
+            result = await self.client.get("/v1/templates" + query, headers=self.auth)
+            self.error(result, 422, "validation_error")

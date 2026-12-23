@@ -1,6 +1,6 @@
 # Notification Dispatch Service
 
-An order notification service for an ethnic-wear store. The API stores immutable message templates for email, SMS and WhatsApp. Notification delivery, retries and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
+An order notification service for an ethnic-wear store. The API stores and previews immutable message templates for email, SMS and WhatsApp. Notification delivery, retries and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
 
 ## Run locally on macOS or Linux
 
@@ -28,6 +28,9 @@ Wait for startup, then use the same terminal for the examples below. The CLI cre
 | --- | --- | --- | --- |
 | GET | `/health` | Public | 200 if the API process is running |
 | POST | `/v1/templates` | Bearer token | 201 with the stored template and a Location header |
+| GET | `/v1/templates` | Bearer token | 200 with a filtered page of versions |
+| GET | `/v1/templates/lookup` | Bearer token | 200 for an exact name, channel and version, or 404 if missing |
+| POST | `/v1/templates/{template_id}/render` | Bearer token | 200 with a plain-text preview, 404 for an unknown ID or 422 for invalid variables |
 | GET | `/v1/templates/{template_id}` | Bearer token | 200 with one template, or 404 for an unknown ID |
 
 ```bash
@@ -40,11 +43,29 @@ curl -i -X POST "$base/v1/templates" \
   -d '{"name":"order_confirmed","channel":"email","version":1,"body":"Order {order_id} confirmed."}'
 # Use the returned Location path if your ID differs.
 curl -i -H "Authorization: Bearer $DISPATCH_TOKEN" "$base/v1/templates/1"
+curl -i -H "Authorization: Bearer $DISPATCH_TOKEN" \
+  "$base/v1/templates?channel=email&page=1&page_size=10"
+curl -i -H "Authorization: Bearer $DISPATCH_TOKEN" \
+  "$base/v1/templates/lookup?name=order_confirmed&channel=email&version=1"
+curl -i -X POST "$base/v1/templates/1/render" \
+  -H "Authorization: Bearer $DISPATCH_TOKEN" \
+  -H "Content-Type: application/json" -d '{"variables":{"order_id":"ORD-42"}}'
 kill "$server_pid"
 unset DISPATCH_TOKEN
 ```
 
-The unauthenticated request returns 401. Repeating the POST returns 409. The server rejects unsupported channels, blank messages, non-positive versions and unexpected fields with 422. A validation error has this format.
+The example preview returns `Order ORD-42 confirmed.` in the `text` field. Rendering leaves the stored template and queue unchanged. It never sends a message.
+
+### Template rules
+
+- Use placeholders such as `{order_id}`. Names start with a lowercase English letter and may contain lowercase letters, digits and underscores. Each name can have up to 64 characters. Use at most 64 distinct fields per template.
+- Supply exactly the required keys in `variables`, each with a string of 1 to 1,024 characters. Use an empty object for static messages. A repeated placeholder needs just one value.
+- Double braces print a literal brace. For example, `{{store}} {item}` becomes `{store} kurta` when the item is `kurta`. Substituted values are treated as plain text. Rendered output is limited to 16,384 characters.
+- The list accepts optional exact `name` and `channel` filters. Results use ascending IDs. Page numbers start at 1 and `page_size` defaults to 20 with a maximum of 100. Each response includes `items`, `page`, `page_size`, `total` and `has_next`. Pages past the end are empty.
+
+### Error responses
+
+The unauthenticated request returns 401. Repeating template creation with the same name, channel and version returns 409. The server rejects unsupported channels, blank messages, non-positive versions and unexpected fields with 422. A validation error has this format.
 
 ```json
 {"error":{"code":"validation_error","message":"Check the request fields.","issues":[{"field":"body.version","reason":"Input should be greater than or equal to 1"}]}}

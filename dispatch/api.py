@@ -4,32 +4,66 @@ import secrets
 import sqlite3
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as HTTPError
 
-from .db import connect, publish, transaction
+from .db import connect, publish, template_page, template_version, transaction
+from .templates import MAX_FIELDS, NAME, TemplateError, placeholders, render
+
+Channel = Literal["email", "sms", "whatsapp"]
+TemplateId = Annotated[int, Path(ge=1, le=9223372036854775807)]
 
 
 class TemplateInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$", examples=["order_confirmed"])
-    channel: Literal["email", "sms", "whatsapp"]
+    name: str = Field(pattern=f"^{NAME}$", examples=["order_confirmed"])
+    channel: Channel
     version: int = Field(strict=True, ge=1, le=2147483647)
     body: str = Field(min_length=1, max_length=4096, examples=["Order {order_id} confirmed."])
+
+    @field_validator("body")
+    @classmethod
+    def validate_body(cls, body):
+        placeholders(body)
+        return body
+
+
+class RenderInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    variables: dict[Annotated[str, Field(pattern=f"^{NAME}$")],
+                    Annotated[str, Field(min_length=1, max_length=1024)]] = Field(
+        max_length=MAX_FIELDS, examples=[{"order_id": "ORD-42"}],
+        description="Supply one string value for each distinct placeholder."
+    )
+
+
+class Preview(BaseModel):
+    template_id: int
+    channel: Channel
+    version: int
+    text: str
 
 
 class TemplateRecord(BaseModel):
     id: int
     name: str
-    channel: str
+    channel: Channel
     version: int
     body: str
     created_by: str
     created_at: int = Field(description="Unix time in seconds")
+
+
+class TemplatePage(BaseModel):
+    items: list[TemplateRecord]
+    page: int
+    page_size: int
+    total: int
+    has_next: bool
 
 
 class Health(BaseModel):
@@ -80,11 +114,15 @@ def install_handlers(app):
         return failure(500, "internal_error", "The request could not be completed.")
 
 
-def read_template(db, template_id):
-    row = db.execute("SELECT * FROM templates WHERE id=?", (template_id,)).fetchone()
+def require_template(row):
     if row is None:
         raise HTTPException(404, "Template not found.")
     return TemplateRecord(**dict(row))
+
+
+def read_template(db, template_id):
+    row = db.execute("SELECT * FROM templates WHERE id=?", (template_id,)).fetchone()
+    return require_template(row)
 
 
 def create_app():
@@ -96,8 +134,8 @@ def create_app():
     if not actor:
         raise RuntimeError("Set DISPATCH_ACTOR to the identity of the API client.")
 
-    app = FastAPI(title="Notification Dispatch Service", version="0.2.0",
-                  description="Create and retrieve immutable templates for order notifications.")
+    app = FastAPI(title="Notification Dispatch Service", version="0.3.0",
+                  description="Publish, list, look up and preview versioned order notification templates.")
     install_handlers(app)
     bearer = HTTPBearer(auto_error=False, scheme_name="DispatchToken")
 
@@ -115,6 +153,9 @@ def create_app():
         503: {"model": ErrorResponse, "description": "Storage unavailable"},
         500: {"model": ErrorResponse, "description": "Unexpected failure"},
     }
+
+    lookup_errors = {**protected, 404: {"model": ErrorResponse,
+                                        "description": "Template not found"}}
 
     @app.get("/health", tags=["Service"])
     def health() -> Health:
@@ -138,13 +179,53 @@ def create_app():
         response.headers["Location"] = f"/v1/templates/{key}"
         return record
 
-    @app.get("/v1/templates/{template_id}", tags=["Templates"],
-             responses={**protected, 404: {"model": ErrorResponse,
-                                           "description": "Unknown template ID"}})
-    def get_template(template_id: Annotated[int, Path(ge=1, le=9223372036854775807)],
+    @app.get("/v1/templates", tags=["Templates"], responses=protected)
+    def list_templates(
+        page: Annotated[int, Query(ge=1, le=2147483647)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+        name: Annotated[str | None, Query(pattern=f"^{NAME}$")] = None,
+        channel: Channel | None = None,
+        principal: str = Depends(authenticate),
+    ) -> TemplatePage:
+        """List versions by ascending ID. Filters use exact matches."""
+        with connect(database, principal) as db:
+            rows, total = template_page(db, name=name, channel=channel,
+                                        page=page, page_size=page_size)
+        return TemplatePage(items=[TemplateRecord(**dict(row)) for row in rows],
+                            page=page, page_size=page_size, total=total,
+                            has_next=page * page_size < total)
+
+    @app.get("/v1/templates/lookup", tags=["Templates"], responses=lookup_errors)
+    def lookup_template(
+        name: Annotated[str, Query(pattern=f"^{NAME}$")],
+        channel: Channel,
+        version: Annotated[int, Query(ge=1, le=2147483647)],
+        principal: str = Depends(authenticate),
+    ) -> TemplateRecord:
+        """Return exactly the requested name, channel and version, without fallback."""
+        with connect(database, principal) as db:
+            return require_template(template_version(db, name, channel, version))
+
+    @app.get("/v1/templates/{template_id}", tags=["Templates"], responses=lookup_errors)
+    def get_template(template_id: TemplateId,
                      principal: str = Depends(authenticate)) -> TemplateRecord:
         """Look up a published template by its numeric ID."""
         with connect(database, principal) as db:
             return read_template(db, template_id)
+
+    @app.post("/v1/templates/{template_id}/render", tags=["Templates"],
+              responses=lookup_errors)
+    def preview_template(template_id: TemplateId, data: RenderInput,
+                         principal: str = Depends(authenticate)) -> Preview:
+        """Preview plain text without queuing or sending a notification."""
+        with connect(database, principal) as db:
+            template = read_template(db, template_id)
+        try:
+            text = render(template.body, data.variables)
+        except TemplateError as exc:
+            raise RequestValidationError([{"loc": ("body", "variables"), "msg": str(exc),
+                                           "type": "value_error"}]) from exc
+        return Preview(template_id=template.id, channel=template.channel,
+                       version=template.version, text=text)
 
     return app

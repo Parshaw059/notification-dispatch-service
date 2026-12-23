@@ -106,3 +106,31 @@ def history(db, job_id):
              current=json.loads(r["new_state"]))
         for r in rows
     ]
+
+
+def template_version(db, name, channel, version):
+    return db.execute(
+        "SELECT * FROM templates WHERE name=? AND channel=? AND version=?",
+        (name, channel, version),
+    ).fetchone()
+
+
+def template_page(db, *, name, channel, page, page_size):
+    filters = []
+    params = []
+    if name is not None:
+        filters.append("name=?")
+        params.append(name)
+    if channel is not None:
+        filters.append("channel=?")
+        params.append(channel)
+    where = " WHERE " + " AND ".join(filters) if filters else ""
+    # Read both queries from one snapshot. Published template IDs only grow.
+    db.execute("BEGIN")
+    with db:
+        total = db.execute("SELECT count(*) FROM templates" + where, params).fetchone()[0]
+        rows = db.execute(
+            "SELECT * FROM templates" + where + " ORDER BY id ASC LIMIT ? OFFSET ?",
+            (*params, page_size, (page - 1) * page_size),
+        ).fetchall()
+    return rows, total

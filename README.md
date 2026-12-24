@@ -1,6 +1,6 @@
 # Notification Dispatch Service
 
-An order notification service for an ethnic-wear store. The API stores and previews immutable message templates for email, SMS and WhatsApp. Notification delivery, retries and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
+An order notification service for an ethnic-wear store. The API stores and previews email, SMS and WhatsApp templates, accepts jobs into a persistent SQLite queue and reports their current status. Notification delivery, retries and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
 
 ## Run locally on macOS or Linux
 
@@ -32,6 +32,9 @@ Wait for startup, then use the same terminal for the examples below. The CLI cre
 | GET | `/v1/templates/lookup` | Bearer token | 200 for an exact name, channel and version, or 404 if missing |
 | POST | `/v1/templates/{template_id}/render` | Bearer token | 200 with a plain-text preview, 404 for an unknown ID or 422 for invalid variables |
 | GET | `/v1/templates/{template_id}` | Bearer token | 200 with one template, or 404 for an unknown ID |
+| POST | `/v1/notifications` | Bearer token | 202 with a new job ID and a Location header for polling |
+| GET | `/v1/notifications` | Bearer token | 200 with paginated job summaries filtered by channel or status |
+| GET | `/v1/notifications/{job_id}/status` | Bearer token | 200 with the current job state, 404 for an unknown UUID |
 
 ```bash
 base=http://127.0.0.1:8000
@@ -50,11 +53,31 @@ curl -i -H "Authorization: Bearer $DISPATCH_TOKEN" \
 curl -i -X POST "$base/v1/templates/1/render" \
   -H "Authorization: Bearer $DISPATCH_TOKEN" \
   -H "Content-Type: application/json" -d '{"variables":{"order_id":"ORD-42"}}'
+# Queue an email using the template created above. Use its actual ID if different.
+job=$(curl -fsS -X POST "$base/v1/notifications" \
+  -H "Authorization: Bearer $DISPATCH_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template_id":1,"channel":"email","recipient":"buyer@example.invalid","variables":{"order_id":"ORD-42"}}')
+echo "$job"
+job_id=$(echo "$job" | python -c 'import json,sys; print(json.load(sys.stdin)["job_id"])')
+curl -i -H "Authorization: Bearer $DISPATCH_TOKEN" "$base/v1/notifications/$job_id/status"
+curl -i -H "Authorization: Bearer $DISPATCH_TOKEN" \
+  "$base/v1/notifications?status=queued&channel=email&page=1&page_size=10"
 kill "$server_pid"
 unset DISPATCH_TOKEN
 ```
 
 The example preview returns `Order ORD-42 confirmed.` in the `text` field. Rendering leaves the stored template and queue unchanged. It never sends a message.
+
+### Notification queue
+
+Run migrations again when upgrading an earlier database. The third migration adds indexes for listing jobs. The API uses one configured service identity with access to the entire queue.
+
+- Select the ID of an immutable template version. Supply its matching channel and the exact variables required for rendering. Submit an empty object for a static template.
+- The email check accepts common ASCII addresses with an unquoted local part and dotted domain. SMS and WhatsApp use `+` and 8 to 15 digits, starting with a nonzero digit. These are syntax checks only.
+- A successful POST commits the new job and its initial audit event together. HTTP 202 means the job is queued. Delivery requires a separate worker. Each accepted request creates a new job, including repeated submissions.
+- Save the returned `job_id` or follow the `Location` header. The status response includes the channel, template ID, state, attempt counts, creation time, eligibility time and error code. Neither status nor list responses include recipient addresses or template variables.
+- Filter the list by `channel` or `status`, or combine both. Page numbering starts at 1. Page size defaults to 20 and is capped at 100. Results use descending creation time with ascending job IDs for ties. Each page reflects its own database snapshot, so new submissions or state changes can shift entries between requests.
+- A missing template or unknown job returns 404. Invalid recipients, channel mismatches, malformed UUIDs and invalid variables return 422. Invalid submissions create no queue entries.
 
 ### Template rules
 

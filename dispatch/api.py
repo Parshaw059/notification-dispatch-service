@@ -3,15 +3,18 @@ import os
 import secrets
 import sqlite3
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from starlette.exceptions import HTTPException as HTTPError
 
-from .db import connect, publish, template_page, template_version, transaction
+from .db import (connect, enqueue, notification_page, notification_status, publish,
+                 template_page, template_version, transaction)
+from .recipients import validate_recipient
 from .templates import MAX_FIELDS, NAME, TemplateError, placeholders, render
 
 Channel = Literal["email", "sms", "whatsapp"]
@@ -39,6 +42,43 @@ class RenderInput(BaseModel):
         max_length=MAX_FIELDS, examples=[{"order_id": "ORD-42"}],
         description="Supply one string value for each distinct placeholder."
     )
+
+
+JobState = Literal["queued", "processing", "retry", "sent", "dead_letter"]
+
+
+class NotificationInput(RenderInput):
+    template_id: int = Field(strict=True, ge=1, le=9223372036854775807)
+    channel: Channel
+    recipient: str = Field(min_length=1, max_length=254, examples=["buyer@example.invalid"],
+                           description="Email address or international phone number with +.")
+
+    @field_validator("recipient")
+    @classmethod
+    def check_recipient(cls, value: str, info: ValidationInfo) -> str:
+        if "channel" in info.data:
+            return validate_recipient(info.data["channel"], value)
+        return value
+
+
+class JobStatus(BaseModel):
+    job_id: UUID
+    template_id: int
+    channel: Channel
+    status: JobState
+    attempts: int
+    max_attempts: int
+    created_at: int = Field(description="UTC Unix seconds")
+    available_at: int | None = Field(description="Eligible time in Unix seconds for queued or retry jobs")
+    error_code: str | None
+
+
+class JobPage(BaseModel):
+    items: list[JobStatus]
+    page: int
+    page_size: int
+    total: int
+    has_next: bool
 
 
 class Preview(BaseModel):
@@ -125,6 +165,18 @@ def read_template(db, template_id):
     return require_template(row)
 
 
+def invalid_field(field, message):
+    return RequestValidationError([{"loc": ("body", field), "msg": message,
+                                    "type": "value_error"}])
+
+
+def render_checked(template, variables):
+    try:
+        return render(template.body, variables)
+    except TemplateError as exc:
+        raise invalid_field("variables", str(exc)) from exc
+
+
 def create_app():
     token = os.environ.get("DISPATCH_TOKEN", "")
     actor = os.environ.get("DISPATCH_ACTOR", "").strip()
@@ -134,8 +186,8 @@ def create_app():
     if not actor:
         raise RuntimeError("Set DISPATCH_ACTOR to the identity of the API client.")
 
-    app = FastAPI(title="Notification Dispatch Service", version="0.3.0",
-                  description="Publish, list, look up and preview versioned order notification templates.")
+    app = FastAPI(title="Notification Dispatch Service", version="0.4.0",
+                  description="Manage versioned templates, queue order notifications and check their status.")
     install_handlers(app)
     bearer = HTTPBearer(auto_error=False, scheme_name="DispatchToken")
 
@@ -220,12 +272,58 @@ def create_app():
         """Preview plain text without queuing or sending a notification."""
         with connect(database, principal) as db:
             template = read_template(db, template_id)
-        try:
-            text = render(template.body, data.variables)
-        except TemplateError as exc:
-            raise RequestValidationError([{"loc": ("body", "variables"), "msg": str(exc),
-                                           "type": "value_error"}]) from exc
+        text = render_checked(template, data.variables)
         return Preview(template_id=template.id, channel=template.channel,
                        version=template.version, text=text)
+
+    @app.post("/v1/notifications", status_code=202, tags=["Notifications"],
+              responses={**lookup_errors, 202: {
+                  "description": "Queued. Poll the Location URL for the latest state.",
+                  "headers": {"Location": {"schema": {"type": "string"},
+                                           "description": "Status path for this job"}},
+              }})
+    def submit_notification(data: NotificationInput, response: Response,
+                            principal: str = Depends(authenticate)) -> JobStatus:
+        """Validate one template version and enqueue a job. Each accepted POST creates a job."""
+        with connect(database, principal) as db:
+            # Templates are immutable, so validation can run before acquiring the write lock.
+            template = read_template(db, data.template_id)
+            if data.channel != template.channel:
+                raise invalid_field("channel", "Channel must match the selected template.")
+            render_checked(template, data.variables)
+            with transaction(db):
+                job_id = enqueue(db, data.template_id, data.channel, data.recipient, data.variables)
+                job = JobStatus(**dict(notification_status(db, job_id)))
+        response.headers["Location"] = f"/v1/notifications/{job_id}/status"
+        return job
+
+    @app.get("/v1/notifications", tags=["Notifications"], responses=protected)
+    def list_notifications(
+        page: Annotated[int, Query(ge=1, le=2147483647)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+        channel: Channel | None = None,
+        status: JobState | None = None,
+        principal: str = Depends(authenticate),
+    ) -> JobPage:
+        """List jobs by descending creation time and ascending ID, omitting message data."""
+        with connect(database, principal) as db:
+            rows, total = notification_page(db, channel=channel, status=status,
+                                            page=page, page_size=page_size)
+        return JobPage(items=[JobStatus(**dict(row)) for row in rows],
+                       page=page, page_size=page_size, total=total,
+                       has_next=page * page_size < total)
+
+    @app.get("/v1/notifications/{job_id}/status", tags=["Notifications"],
+             responses={**protected, 404: {"model": ErrorResponse,
+                                           "description": "Unknown job ID"}})
+    def get_notification_status(job_id: UUID, response: Response,
+                                principal: str = Depends(authenticate)) -> JobStatus:
+        """Read the current delivery state and attempt count of a queued or completed job."""
+        with connect(database, principal) as db:
+            row = notification_status(db, str(job_id))
+        if row is None:
+            raise HTTPException(404, "Notification not found.")
+        response.headers["Cache-Control"] = "no-store"
+        return JobStatus(**dict(row))
 
     return app

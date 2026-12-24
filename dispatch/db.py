@@ -134,3 +134,36 @@ def template_page(db, *, name, channel, page, page_size):
             (*params, page_size, (page - 1) * page_size),
         ).fetchall()
     return rows, total
+
+
+# Public status queries deliberately omit recipient addresses and template values.
+_STATUS_COLUMNS = """id AS job_id, template_id, channel, status, attempts,
+                     max_attempts, created_at, available_at, error_code"""
+
+
+def notification_status(db, job_id):
+    return db.execute(
+        f"SELECT {_STATUS_COLUMNS} FROM notifications WHERE id=?", (job_id,)
+    ).fetchone()
+
+
+def notification_page(db, *, channel, status, page, page_size):
+    filters = []
+    params = []
+    if channel is not None:
+        filters.append("channel=?")
+        params.append(channel)
+    if status is not None:
+        filters.append("status=?")
+        params.append(status)
+    where = " WHERE " + " AND ".join(filters) if filters else ""
+    # Count and page must describe the same snapshot even while a worker is active.
+    db.execute("BEGIN")
+    with db:
+        total = db.execute("SELECT count(*) FROM notifications" + where, params).fetchone()[0]
+        rows = db.execute(
+            f"SELECT {_STATUS_COLUMNS} FROM notifications" + where
+            + " ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?",
+            (*params, page_size, (page - 1) * page_size),
+        ).fetchall()
+    return rows, total

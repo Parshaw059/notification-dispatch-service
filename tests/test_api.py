@@ -16,7 +16,7 @@ TEMPLATE = {"name": "order_confirmed", "version": 1, "channel": "email",
             "body": "Order {order_id} confirmed."}
 
 
-class ApiTests(unittest.IsolatedAsyncioTestCase):
+class ApiCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(folder) / "app.sqlite3"
@@ -40,6 +40,14 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(detail["issues"], list)
         self.assertNotIn(self.token, response.text)
 
+    async def publish_example(self, **changes):
+        result = await self.client.post("/v1/templates", json={**TEMPLATE, **changes},
+                                        headers=self.auth)
+        self.assertEqual(result.status_code, 201, result.text)
+        return result.json()
+
+
+class ApiTests(ApiCase):
     async def test_health_and_docs(self):
         self.assertEqual((await self.client.get("/health")).json(), {"status": "ok"})
         self.assertEqual((await self.client.get("/docs")).status_code, 200)
@@ -119,12 +127,6 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.client.post("/v1/templates", json=TEMPLATE, headers=self.auth)
                 self.error(result, status, code)
                 self.assertNotIn("private detail", result.text)
-
-    async def publish_example(self, **changes):
-        result = await self.client.post("/v1/templates", json={**TEMPLATE, **changes},
-                                        headers=self.auth)
-        self.assertEqual(result.status_code, 201, result.text)
-        return result.json()
 
     async def test_template_routes_require_authentication(self):
         lookup = "/v1/templates/lookup?name=order_confirmed&channel=email&version=1"

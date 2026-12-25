@@ -1,6 +1,6 @@
 # Notification Dispatch Service
 
-An order notification service for an ethnic-wear store. The API stores and previews email, SMS and WhatsApp templates, accepts jobs into a persistent SQLite queue and reports their current status. Notification delivery, retries and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
+An order notification service for an ethnic-wear store. The API stores and previews email, SMS and WhatsApp templates, accepts jobs into a persistent SQLite queue and reports their current status. A separate worker simulates delivery locally. Channel adapters, exponential backoff and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
 
 ## Run locally on macOS or Linux
 
@@ -79,6 +79,27 @@ Run migrations again when upgrading an earlier database. The third migration add
 - Filter the list by `channel` or `status`, or combine both. Page numbering starts at 1. Page size defaults to 20 and is capped at 100. Results use descending creation time with ascending job IDs for ties. Each page reflects its own database snapshot, so new submissions or state changes can shift entries between requests.
 - A missing template or unknown job returns 404. Invalid recipients, channel mismatches, malformed UUIDs and invalid variables return 422. Invalid submissions create no queue entries.
 
+### Run the local queue worker
+
+Use a development database with fictional recipients. The simulator records successful test jobs as `sent` and never contacts an email, SMS or WhatsApp provider. It prints the worker ID, job ID and outcome without the recipient or message.
+
+After queuing a test job, run these commands from the project root in a second terminal. If you use a custom database, set the same `DISPATCH_DB` in both terminals.
+
+```bash
+source .venv/bin/activate
+python -m dispatch migrate --db "${DISPATCH_DB:-dispatch.sqlite3}"
+python -m dispatch.worker --simulate --once
+```
+
+Omit `--once` for continuous polling. The worker waits one second when idle. Stop it with Ctrl+C. Use `--lease-seconds 60` to set the claim duration in seconds. The default is 60. Each process gets a distinct audit identity.
+
+1. The worker starts a short SQLite write transaction, handles up to 100 expired claims and reserves the earliest due job. It increments the attempt counter and commits before rendering the pinned template or calling the simulator.
+2. A successful simulation moves the job to `sent`. A temporary provider failure schedules another attempt after 30 seconds when attempts remain. Permanent errors and exhausted attempts move to `dead_letter`.
+3. If a worker stops, a later poll recovers the expired job for retry or marks it exhausted. The attempt number and lease deadline guard completion. A stale result reports `lease_lost` without changing the newer attempt.
+4. Poll the job's status URL to see the result. Each state change has an audit entry. An idle worker returns `idle` in single-poll mode.
+
+Two workers can compete for one due job, but only one can reserve the current attempt. Recovery permits another attempt if a process stops after provider acceptance and before recording completion. Future external providers should use the stable job ID as an idempotency key where supported.
+
 ### Template rules
 
 - Use placeholders such as `{order_id}`. Names start with a lowercase English letter and may contain lowercase letters, digits and underscores. Each name can have up to 64 characters. Use at most 64 distinct fields per template.
@@ -107,7 +128,7 @@ To refresh the contract after editing routes, run `python -m dispatch.export_sch
 | notification_events | Ordered state snapshots | Creation and updates write history in the same transaction. |
 | schema_migrations | Applied SQL files and checksums | Add a numbered migration for each change. Editing applied files stops migration. |
 
-Each job starts in `queued`. A claim moves a queued or retrying job to `processing` and increments its attempt counter. Processing can end in `sent`, `retry` or `dead_letter`. The last permitted attempt cannot schedule a retry. Both terminal states are final. The worker will be responsible for checking due times, acquiring leases and applying retry delays.
+Each job starts in `queued`. A claim moves a queued or retrying job to `processing` and increments its attempt counter. Processing can end in `sent`, `retry` or `dead_letter`. The last permitted attempt cannot schedule a retry. Both terminal states are final. The worker checks due times, acquires leases and applies retry delays.
 
 Indexes support the next due job per channel, expired leases, status lists, template references and ordered event history. Scheduling uses Unix seconds. Events use UTC timestamps and an integer sequence to order changes within the same millisecond.
 
@@ -119,4 +140,4 @@ Application connections reject manual event inserts. Database triggers reject ev
 
 ## Checks
 
-The test suite uses temporary databases. API tests cover authentication, authorship, validation, duplicate rejection, error handling and schema consistency. It exercises all three channels, version pinning, foreign keys, migration failure and drift, state transitions, retry exhaustion, audit integrity, transaction rollback and the due-job index. Worker transitions are simulated in SQL.
+The test suite uses temporary databases. API tests cover authentication, authorship, validation, duplicate rejection, error handling and schema consistency. It exercises all three channels, version pinning, foreign keys, migration failure and drift, state transitions, retry exhaustion, audit integrity, transaction rollback and the due-job index. Worker tests also cover simultaneous claims, expired leases, stale results and simulated provider outcomes.

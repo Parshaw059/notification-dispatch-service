@@ -8,7 +8,7 @@ The target is a working, documented API by 30 December. Reserve 31 December for 
 | 22 Dec · complete | Build the REST API with authentication, consistent errors, template creation and ID lookup, and OpenAPI documentation. | Compare a valid request with a missing credential and a malformed request. Verify the authenticated actor reaches the database. |
 | 23 Dec · complete | Add lookup by name, channel and version, placeholder validation, rendering and pagination. | Render an order confirmation. Reject invalid placeholders and duplicate versions. Check a second page. |
 | 24 Dec · complete | Add notification submission, paginated listing and a status endpoint. | Return HTTP 202 with a job ID and read its queued state. Reject bad recipients and mismatched channels. |
-| 25 Dec | Implement a worker with atomic claims, lease recovery and a local test provider. | Run two workers against one due job. Verify one claim and recover a simulated abandoned lease. |
+| 25 Dec · complete | Implement a worker with atomic claims, lease recovery and a local test provider. | Run two workers against one due job. Verify one claim and recover a simulated abandoned lease. |
 | 26 Dec | Connect email, SMS and WhatsApp delivery adapters to the worker. Use sandbox or simulated delivery for the demo. | Verify rendered content and provider responses for all channels. Label simulated deliveries explicitly. |
 | 27 Dec | Add capped exponential backoff and classify temporary and permanent errors. | Simulate timeouts and verify increasing delays. Ensure jobs cannot run before their scheduled time. |
 | 28 Dec | Enforce separate rate limits per channel across workers. | Saturate SMS and confirm email and WhatsApp continue. Rate deferral must not consume a delivery attempt. |
@@ -40,3 +40,7 @@ Added template lookup by name, channel and version, filtered pagination and mess
 ## Daily worksheet · 24 December
 
 Added authenticated APIs to queue email, SMS and WhatsApp notifications, list jobs by channel and status, and check each job using its unique ID. Validated recipients, template channels and message variables before submission. Verified that queued jobs and their audit records survive a database upgrade and that a new job remains available after restarting the API. Updated the OpenAPI documentation and added 11 tests. All 41 tests passed locally.
+
+## Daily worksheet · 25 December
+
+Implemented a background worker for the notification queue and tested it with a local delivery simulator. Verified that two workers competing for one queued notification made a single delivery attempt. Tested recovery after a worker stopped and checked that an expired attempt could not overwrite a newer result. Confirmed each state change in the audit history and verified the final status through the API. All 50 automated tests passed.

@@ -1,6 +1,6 @@
 # Notification Dispatch Service
 
-An order notification service for an ethnic-wear store. The API stores and previews email, SMS and WhatsApp templates, accepts jobs into a persistent SQLite queue and reports their current status. A separate worker simulates delivery locally. Channel adapters, exponential backoff and rate limits are upcoming milestones in the [delivery plan](docs/plan.md).
+An order notification service for an ethnic-wear store. The API stores and previews email, SMS and WhatsApp templates, accepts jobs into a persistent SQLite queue and reports their current status. The worker simulates channel delivery, retries temporary failures and enforces a separate limit for each channel. See the [delivery plan](docs/plan.md).
 
 ## Run locally on macOS or Linux
 
@@ -94,11 +94,40 @@ python -m dispatch.worker --simulate --once
 Omit `--once` for continuous polling. The worker waits one second when idle. Stop it with Ctrl+C. Use `--lease-seconds 60` to set the claim duration in seconds. The default is 60. Each process gets a distinct audit identity.
 
 1. The worker starts a short SQLite write transaction, handles up to 100 expired claims and reserves the earliest due job. It increments the attempt counter and commits before rendering the pinned template or calling the simulator.
-2. A successful simulation moves the job to `sent`. A temporary provider failure schedules another attempt after 30 seconds when attempts remain. Permanent errors and exhausted attempts move to `dead_letter`.
+2. A successful simulation moves the job to `sent`. Temporary failures retry after 30, 60, 120 and 240 seconds with the default five attempts. Larger budgets double the delay up to a 900-second cap. Permanent errors and exhausted attempts move to `dead_letter`.
 3. If a worker stops, a later poll recovers the expired job for retry or marks it exhausted. The attempt number and lease deadline guard completion. A stale result reports `lease_lost` without changing the newer attempt.
 4. Poll the job's status URL to see the result. Each state change has an audit entry. An idle worker returns `idle` in single-poll mode.
 
 Two workers can compete for one due job, but only one can reserve the current attempt. Recovery permits another attempt if a process stops after provider acceptance and before recording completion. Future external providers should use the stable job ID as an idempotency key where supported.
+
+### Channel adapters and simulated responses
+
+The email adapter builds a MIME message with a text body. The SMS adapter creates a JSON request with a destination and body. The WhatsApp adapter builds a JSON text request using the international number without its leading plus sign. The adapters reuse the job ID as a stable request key. The local transport simulates acceptance or rejection without using credentials or making external requests. A simulated `sent` status does not confirm real delivery.
+
+To exercise a specific response on the next eligible job in a development database, choose one command per test.
+
+```bash
+python -m dispatch.worker --simulate --once --simulate-result accepted
+python -m dispatch.worker --simulate --once --simulate-result temporary
+python -m dispatch.worker --simulate --once --simulate-result timeout
+python -m dispatch.worker --simulate --once --simulate-result rejected
+```
+
+The local provider contract treats a 2xx result as accepted. Connection failures, timeouts, 408, 429 and 5xx trigger exponential backoff when attempts remain. Other responses are permanent rejections. The failed job's status reports a short error code. Payloads and raw provider errors stay out of worker output.
+
+### Per-channel limits
+
+Run `python -m dispatch migrate` before upgrading workers. The fifth migration adds a shared log of claim times. Apply the same configuration to every worker using the database. The defaults below are example development settings.
+
+| Worker setting | Claims in a rolling 60-second window |
+| --- | --- |
+| `DISPATCH_EMAIL_PER_MINUTE` | 60 |
+| `DISPATCH_SMS_PER_MINUTE` | 30 |
+| `DISPATCH_WHATSAPP_PER_MINUTE` | 20 |
+
+All values must be positive integers. Every claim reserves a slot in the same transaction as the job state change, including retries and claims interrupted by a worker crash. A channel with no free slot is skipped before claiming. Its jobs retain their attempt count while other channels continue. Restarting a worker preserves the current window. Each slot becomes available again 60 seconds after its claim.
+
+For a quick check, queue two SMS notifications and an email in a fresh database. Run `DISPATCH_SMS_PER_MINUTE=1 python -m dispatch.worker --simulate`. The email and one SMS can finish immediately. The remaining SMS waits for the first slot to expire. Stop with Ctrl+C.
 
 ### Template rules
 
@@ -126,6 +155,7 @@ To refresh the contract after editing routes, run `python -m dispatch.export_sch
 | templates | Versioned channel-specific messages | A new version preserves the wording used by older jobs. |
 | notifications | One durable queue entry per notification | The template and notification must use the same channel. |
 | notification_events | Ordered state snapshots | Creation and updates write history in the same transaction. |
+| delivery_claims | Rolling channel usage | One immutable reservation per job and attempt, with time and worker identity. |
 | schema_migrations | Applied SQL files and checksums | Add a numbered migration for each change. Editing applied files stops migration. |
 
 Each job starts in `queued`. A claim moves a queued or retrying job to `processing` and increments its attempt counter. Processing can end in `sent`, `retry` or `dead_letter`. The last permitted attempt cannot schedule a retry. Both terminal states are final. The worker checks due times, acquires leases and applies retry delays.

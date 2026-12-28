@@ -1,6 +1,6 @@
 """SQLite queue worker with a local, non-networked delivery simulator."""
 import argparse
-from dataclasses import dataclass
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -8,30 +8,34 @@ import time
 from uuid import uuid4
 
 from .db import connect, transaction
+from .providers import (SIMULATED_RESPONSES, Message, RejectedMessage, TemporaryFailure,
+                        simulate)
 from .recipients import validate_recipient
 from .templates import render
 
 
-@dataclass(frozen=True)
-class Message:
-    job_id: str
-    channel: str
-    recipient: str
-    text: str
+DEFAULT_LIMITS = {"email": 60, "sms": 30, "whatsapp": 20}
 
 
-class TemporaryFailure(Exception):
-    """The provider could not accept the delivery on this attempt."""
+def retry_delay(attempt):
+    """Double the 30-second base delay up to a 15-minute ceiling."""
+    return min(900, 30 * 2 ** min(attempt - 1, 5))
 
 
-class RejectedMessage(Exception):
-    """The provider rejected this message permanently."""
-
-
-def simulate(message: Message):
-    """Accept a valid local message. Never contact a provider or log the payload."""
-    if not message.text.strip():
-        raise RejectedMessage("empty message")
+def eligible_channels(db, now_ms, limits):
+    """Count claims from the last minute while holding the claim transaction."""
+    allowed = []
+    for channel in DEFAULT_LIMITS:
+        limit = limits[channel]
+        if type(limit) is not int or limit < 1:
+            raise ValueError(f"Invalid per-minute limit for {channel}")
+        count = db.execute("""
+            SELECT count(*) FROM delivery_claims
+            WHERE channel=? AND claimed_at_ms>?
+        """, (channel, now_ms - 60_000)).fetchone()[0]
+        if count < limit:
+            allowed.append(channel)
+    return allowed
 
 
 def recover_expired(db, now):
@@ -49,26 +53,37 @@ def recover_expired(db, now):
     """, (now, now)).rowcount
 
 
-def claim(db, lease_seconds=60, *, clock=time.time):
+def claim(db, lease_seconds=60, *, clock=time.time, limits=None):
     """Reserve at most one due job and commit before calling any provider."""
     if not isinstance(lease_seconds, int) or lease_seconds < 1:
         raise ValueError("lease_seconds must be a positive integer")
     with transaction(db):
         # Read the clock after BEGIN IMMEDIATE has acquired the write lock.
-        now = int(clock())
+        now_ms = int(clock() * 1000)
+        now = now_ms // 1000
         recover_expired(db, now)
-        job = db.execute("""
+        allowed = eligible_channels(db, now_ms, DEFAULT_LIMITS if limits is None else limits)
+        if not allowed:
+            return None
+        params = ",".join("?" for _ in allowed)
+        job = db.execute(f"""
             UPDATE notifications
             SET status='processing', attempts=attempts+1, available_at=NULL,
                 lease_until=?, error_code=NULL
             WHERE id=(
                 SELECT id FROM notifications
                 WHERE status IN ('queued','retry') AND available_at<=?
+                AND channel IN ({params})
                 ORDER BY available_at, id LIMIT 1
             )
             RETURNING id, channel, template_id, recipient, variables, attempts,
                       max_attempts, lease_until
-        """, (now + lease_seconds, now)).fetchone()
+        """, (now + lease_seconds, now, *allowed)).fetchone()
+        if job is not None:
+            db.execute("""
+                INSERT INTO delivery_claims(job_id, attempt, channel, claimed_at_ms)
+                VALUES (?, ?, ?, ?)
+            """, (job["id"], job["attempts"], job["channel"], now_ms))
     return job
 
 
@@ -81,7 +96,7 @@ def finish(db, job, *, error=None, clock=time.time):
             status = "sent"
         elif error == "PROVIDER_TEMPORARY" and job["attempts"] < job["max_attempts"]:
             status = "retry"
-            available = now + 30
+            available = now + retry_delay(job["attempts"])
         else:
             status = "dead_letter"
         # The attempt counter increases on every claim, including after recovery.
@@ -93,9 +108,9 @@ def finish(db, job, *, error=None, clock=time.time):
         return status if result.rowcount == 1 else "lease_lost"
 
 
-def run_once(db, provider=simulate, *, lease_seconds=60, clock=time.time):
+def run_once(db, provider=simulate, *, lease_seconds=60, clock=time.time, limits=None):
     """Return a payload-free result for one job, or None when no job is due."""
-    job = claim(db, lease_seconds, clock=clock)
+    job = claim(db, lease_seconds, clock=clock, limits=limits)
     if job is None:
         return None
     template = db.execute("SELECT body FROM templates WHERE id=?", (job["template_id"],)).fetchone()
@@ -126,7 +141,19 @@ def main():
     parser.add_argument("--simulate", action="store_true", required=True,
                         help="Record simulated deliveries in this development database")
     parser.add_argument("--lease-seconds", type=int, default=60)
+    parser.add_argument("--simulate-result", choices=SIMULATED_RESPONSES, default="accepted",
+                        help="Select a local provider outcome for this invocation")
     args = parser.parse_args()
+    limits = {}
+    for channel, default in DEFAULT_LIMITS.items():
+        key = f"DISPATCH_{channel.upper()}_PER_MINUTE"
+        try:
+            limits[channel] = int(os.getenv(key, str(default)))
+        except ValueError:
+            parser.error(f"{key} must be a positive integer")
+        if limits[channel] < 1:
+            parser.error(f"{key} must be a positive integer")
+    provider = partial(simulate, outcome=args.simulate_result)
     if args.lease_seconds < 1:
         parser.error("--lease-seconds must be positive")
     if not args.db.is_file():
@@ -134,7 +161,7 @@ def main():
     actor = f"worker:local:{uuid4()}"
     with connect(args.db, actor) as db:
         while True:
-            outcome = run_once(db, lease_seconds=args.lease_seconds)
+            outcome = run_once(db, provider, lease_seconds=args.lease_seconds, limits=limits)
             if outcome or args.once:
                 print(json.dumps({"worker": actor, "simulated": True,
                                   **(outcome or {"status": "idle"})}), flush=True)

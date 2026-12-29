@@ -33,8 +33,10 @@ Wait for startup, then use the same terminal for the examples below. The CLI cre
 | POST | `/v1/templates/{template_id}/render` | Bearer token | 200 with a plain-text preview, 404 for an unknown ID or 422 for invalid variables |
 | GET | `/v1/templates/{template_id}` | Bearer token | 200 with one template, or 404 for an unknown ID |
 | POST | `/v1/notifications` | Bearer token | 202 with a new job ID and a Location header for polling |
-| GET | `/v1/notifications` | Bearer token | 200 with paginated job summaries filtered by channel or status |
+| GET | `/v1/notifications` | Bearer token | 200 with paginated job summaries filtered by channel, status or current error code |
 | GET | `/v1/notifications/{job_id}/status` | Bearer token | 200 with the current job state, 404 for an unknown UUID |
+| GET | `/v1/dead-letters` | Review token | 200 with a page of terminal failures, newest failure first |
+| GET | `/v1/notifications/{job_id}/history` | Review token | 200 with a page of state changes, 404 for an unknown UUID |
 
 ```bash
 base=http://127.0.0.1:8000
@@ -78,6 +80,31 @@ Run migrations again when upgrading an earlier database. The third migration add
 - Save the returned `job_id` or follow the `Location` header. The status response includes the channel, template ID, state, attempt counts, creation time, eligibility time and error code. Neither status nor list responses include recipient addresses or template variables.
 - Filter the list by `channel` or `status`, or combine both. Page numbering starts at 1. Page size defaults to 20 and is capped at 100. Results use descending creation time with ascending job IDs for ties. Each page reflects its own database snapshot, so new submissions or state changes can shift entries between requests.
 - A missing template or unknown job returns 404. Invalid recipients, channel mismatches, malformed UUIDs and invalid variables return 422. Invalid submissions create no queue entries.
+
+### Review failures and audit history
+
+Run migrations before starting the API. Migration 006 creates a read-only view of terminal failures, including jobs from before the upgrade. It does not duplicate message data or change stored jobs.
+
+By default the single service token can also review failures. To separate duties, set `DISPATCH_REVIEW_TOKEN` to a different random token of at least 32 printable, non-space ASCII characters **before starting the API**. In this mode the review token only reads the two review routes. A service token on a review route returns 403. Missing or invalid credentials return 401. The ordinary service token still reads operational job statuses and error codes.
+
+Use a fictional order in a fresh database. Run these commands in the API terminal after submitting a job and before stopping the server in the quick start. Stop any continuously running worker first so that this test worker gets the queued job.
+
+```bash
+python -m dispatch.worker --simulate --once --simulate-result rejected
+review_token="${DISPATCH_REVIEW_TOKEN:-$DISPATCH_TOKEN}"
+curl -fsS -H "Authorization: Bearer $review_token" \
+  "$base/v1/dead-letters?channel=email&reason=permanent&error_code=PROVIDER_REJECTED"
+curl -fsS -H "Authorization: Bearer $review_token" \
+  "$base/v1/notifications/$job_id/history?page=1&page_size=20"
+unset review_token
+```
+
+- A rejected first attempt produces three events in order, `queued`, `processing` and `dead_letter`. The job remains terminal. Reading its history never resubmits it.
+- Both review routes accept `page` and `page_size` with defaults of 1 and 20 and a maximum page size of 100. A page past the end returns an empty list. The history is in ascending event sequence, even when timestamps tie.
+- Each event includes the actor, UTC time, sequence, previous snapshot and current snapshot. Only creation has a null previous snapshot. Each snapshot contains status, attempts, next eligible time, lease expiry and error code. Recipient and message data are excluded.
+- The dead-letter list accepts exact `channel`, `reason` and `error_code` filters. The reason is `permanent` for invalid messages and provider rejections, even on the last attempt. Other jobs that reached their attempt limit are `exhausted`. Unclassified historical failures are `other`. The final sequence and UTC failure time link the entry to its last history event.
+- To find temporary failures still scheduled for retry, use `GET /v1/notifications?status=retry&error_code=PROVIDER_TEMPORARY` with the service token. The filter checks the current code only. Earlier errors remain in history.
+- Supported worker error codes are `PROVIDER_REJECTED`, `INVALID_MESSAGE`, `PROVIDER_TEMPORARY` and `LEASE_EXPIRED`. Invalid filter formats and malformed IDs return 422.
 
 ### Run the local queue worker
 

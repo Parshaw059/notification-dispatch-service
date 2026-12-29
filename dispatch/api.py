@@ -1,4 +1,5 @@
 """REST API for the dispatch service. Start with uvicorn --factory dispatch.api:create_app."""
+from datetime import datetime
 import os
 import secrets
 import sqlite3
@@ -12,8 +13,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from starlette.exceptions import HTTPException as HTTPError
 
-from .db import (connect, enqueue, notification_page, notification_status, publish,
-                 template_page, template_version, transaction)
+from .db import (connect, dead_letter_page, enqueue, history_page, notification_page,
+                 notification_status, publish, template_page, template_version, transaction)
 from .recipients import validate_recipient
 from .templates import MAX_FIELDS, NAME, TemplateError, placeholders, render
 
@@ -81,6 +82,47 @@ class JobPage(BaseModel):
     has_next: bool
 
 
+FailureReason = Literal["permanent", "exhausted", "other"]
+ErrorFilter = Annotated[str | None, Query(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")]
+
+
+class DeadLetter(JobStatus):
+    status: Literal["dead_letter"]
+    error_code: str
+    reason: FailureReason
+    failed_at: datetime
+    final_sequence: int
+
+
+class DeadLetterPage(JobPage):
+    items: list[DeadLetter]
+
+
+class Snapshot(BaseModel):
+    status: JobState
+    attempts: int
+    available_at: int | None
+    lease_until: int | None
+    error_code: str | None
+
+
+class AuditEvent(BaseModel):
+    sequence: int
+    time: datetime = Field(description="UTC timestamp of the change")
+    actor: str
+    previous: Snapshot | None = Field(description="Null only for job creation")
+    current: Snapshot
+
+
+class HistoryPage(BaseModel):
+    job_id: UUID
+    items: list[AuditEvent]
+    page: int
+    page_size: int
+    total: int
+    has_next: bool
+
+
 class Preview(BaseModel):
     template_id: int
     channel: Channel
@@ -133,7 +175,7 @@ def failure(status, code, message, *, issues=(), headers=None):
 def install_handlers(app):
     @app.exception_handler(HTTPError)
     async def http_error(request: Request, exc: HTTPError):
-        codes = {401: "unauthorized", 404: "not_found", 405: "method_not_allowed",
+        codes = {401: "unauthorized", 403: "forbidden", 404: "not_found", 405: "method_not_allowed",
                  409: "template_exists"}
         return failure(exc.status_code, codes.get(exc.status_code, "request_error"),
                        str(exc.detail), headers=exc.headers)
@@ -181,13 +223,18 @@ def create_app():
     token = os.environ.get("DISPATCH_TOKEN", "")
     actor = os.environ.get("DISPATCH_ACTOR", "").strip()
     database = os.environ.get("DISPATCH_DB", "dispatch.sqlite3")
-    if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
-        raise RuntimeError("Set DISPATCH_TOKEN to a random token of at least 32 characters.")
+    separate_review = "DISPATCH_REVIEW_TOKEN" in os.environ
+    review_token = os.getenv("DISPATCH_REVIEW_TOKEN", token)
+    for name, key in (("DISPATCH_TOKEN", token), ("DISPATCH_REVIEW_TOKEN", review_token)):
+        if len(key) < 32 or not key.isascii() or not key.isprintable() or " " in key:
+            raise RuntimeError(f"Set {name} to a random token of at least 32 characters.")
+    if separate_review and secrets.compare_digest(review_token, token):
+        raise RuntimeError("Use a distinct review token or leave DISPATCH_REVIEW_TOKEN unset.")
     if not actor:
         raise RuntimeError("Set DISPATCH_ACTOR to the identity of the API client.")
 
-    app = FastAPI(title="Notification Dispatch Service", version="0.4.0",
-                  description="Manage versioned templates, queue order notifications and check their status.")
+    app = FastAPI(title="Notification Dispatch Service", version="0.7.0",
+                  description="Manage versioned templates, queue notifications and review failures and audit history.")
     install_handlers(app)
     bearer = HTTPBearer(auto_error=False, scheme_name="DispatchToken")
 
@@ -199,6 +246,18 @@ def create_app():
                                 headers={"WWW-Authenticate": "Bearer"})
         return actor
 
+    review_bearer = HTTPBearer(auto_error=False, scheme_name="ReviewToken",
+                               description="Review token or service token in single-client mode")
+
+    def authorize_review(credentials: HTTPAuthorizationCredentials | None = Depends(review_bearer)):
+        supplied = credentials.credentials.encode() if credentials else b""
+        if secrets.compare_digest(supplied, review_token.encode()):
+            return "reviewer" if separate_review else actor
+        if secrets.compare_digest(supplied, token.encode()):
+            raise HTTPException(403, "Review access required.")
+        raise HTTPException(401, "A valid bearer token is required.",
+                            headers={"WWW-Authenticate": "Bearer"})
+
     protected = {
         401: {"model": ErrorResponse, "description": "Missing or invalid bearer token"},
         422: {"model": ErrorResponse, "description": "Invalid request"},
@@ -206,6 +265,8 @@ def create_app():
         500: {"model": ErrorResponse, "description": "Unexpected failure"},
     }
 
+    review_errors = {**protected, 403: {"model": ErrorResponse,
+                                        "description": "Review access required"}}
     lookup_errors = {**protected, 404: {"model": ErrorResponse,
                                         "description": "Template not found"}}
 
@@ -303,12 +364,13 @@ def create_app():
         page_size: Annotated[int, Query(ge=1, le=100)] = 20,
         channel: Channel | None = None,
         status: JobState | None = None,
+        error_code: ErrorFilter = None,
         principal: str = Depends(authenticate),
     ) -> JobPage:
         """List jobs by descending creation time and ascending ID, omitting message data."""
         with connect(database, principal) as db:
             rows, total = notification_page(db, channel=channel, status=status,
-                                            page=page, page_size=page_size)
+                                            error_code=error_code, page=page, page_size=page_size)
         return JobPage(items=[JobStatus(**dict(row)) for row in rows],
                        page=page, page_size=page_size, total=total,
                        has_next=page * page_size < total)
@@ -325,5 +387,43 @@ def create_app():
             raise HTTPException(404, "Notification not found.")
         response.headers["Cache-Control"] = "no-store"
         return JobStatus(**dict(row))
+
+    @app.get("/v1/dead-letters", tags=["Review"], responses=review_errors)
+    def list_dead_letters(
+        response: Response,
+        page: Annotated[int, Query(ge=1, le=2147483647)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+        channel: Channel | None = None,
+        reason: FailureReason | None = None,
+        error_code: ErrorFilter = None,
+        principal: str = Depends(authorize_review),
+    ) -> DeadLetterPage:
+        """List terminal failures in descending event order. Retrying jobs are excluded."""
+        with connect(database, principal) as db:
+            rows, total = dead_letter_page(db, channel=channel, reason=reason,
+                                           error_code=error_code, page=page, page_size=page_size)
+        response.headers["Cache-Control"] = "no-store"
+        return DeadLetterPage(items=[DeadLetter(**dict(row)) for row in rows], page=page,
+                              page_size=page_size, total=total, has_next=page * page_size < total)
+
+    @app.get("/v1/notifications/{job_id}/history", tags=["Review"],
+             responses={**review_errors, 404: {"model": ErrorResponse,
+                                                "description": "Unknown job ID"}})
+    def get_history(
+        job_id: UUID,
+        response: Response,
+        page: Annotated[int, Query(ge=1, le=2147483647)] = 1,
+        page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+        principal: str = Depends(authorize_review),
+    ) -> HistoryPage:
+        """Read the actor, timestamp and before/after state of each change, oldest first."""
+        with connect(database, principal) as db:
+            result = history_page(db, str(job_id), page=page, page_size=page_size)
+        if result is None:
+            raise HTTPException(404, "Notification not found.")
+        items, total = result
+        response.headers["Cache-Control"] = "no-store"
+        return HistoryPage(job_id=job_id, items=items, page=page, page_size=page_size,
+                           total=total, has_next=page * page_size < total)
 
     return app

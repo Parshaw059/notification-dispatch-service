@@ -97,15 +97,29 @@ def enqueue(db, template_id, channel, recipient, variables, max_attempts=5):
     return job_id
 
 
+def _event(row):
+    return dict(time=row["occurred_at"], actor=row["actor"],
+                previous=json.loads(row["previous_state"]) if row["previous_state"] else None,
+                current=json.loads(row["new_state"]))
+
+
 def history(db, job_id):
     rows = db.execute("""SELECT occurred_at,actor,previous_state,new_state
         FROM notification_events WHERE notification_id=? ORDER BY sequence""", (job_id,))
-    return [
-        dict(time=r["occurred_at"], actor=r["actor"],
-             previous=json.loads(r["previous_state"]) if r["previous_state"] else None,
-             current=json.loads(r["new_state"]))
-        for r in rows
-    ]
+    return [_event(row) for row in rows]
+
+
+def history_page(db, job_id, *, page, page_size):
+    db.execute("BEGIN")
+    with db:
+        if db.execute("SELECT 1 FROM notifications WHERE id=?", (job_id,)).fetchone() is None:
+            return None
+        total = db.execute("SELECT count(*) FROM notification_events WHERE notification_id=?",
+                           (job_id,)).fetchone()[0]
+        rows = db.execute("""SELECT sequence, occurred_at, actor, previous_state, new_state
+            FROM notification_events WHERE notification_id=? ORDER BY sequence
+            LIMIT ? OFFSET ?""", (job_id, page_size, (page - 1) * page_size))
+        return [dict(sequence=row["sequence"], **_event(row)) for row in rows], total
 
 
 def template_version(db, name, channel, version):
@@ -147,23 +161,28 @@ def notification_status(db, job_id):
     ).fetchone()
 
 
-def notification_page(db, *, channel, status, page, page_size):
-    filters = []
-    params = []
-    if channel is not None:
-        filters.append("channel=?")
-        params.append(channel)
-    if status is not None:
-        filters.append("status=?")
-        params.append(status)
-    where = " WHERE " + " AND ".join(filters) if filters else ""
-    # Count and page must describe the same snapshot even while a worker is active.
+def _filtered_page(db, source, columns, order, filters, page, page_size):
+    # Only internal constants supply table and column names. Bind all request values.
+    active = [(name, value) for name, value in filters.items() if value is not None]
+    where = " WHERE " + " AND ".join(name + "=?" for name, _ in active) if active else ""
+    params = [value for _, value in active]
     db.execute("BEGIN")
     with db:
-        total = db.execute("SELECT count(*) FROM notifications" + where, params).fetchone()[0]
+        total = db.execute(f"SELECT count(*) FROM {source}{where}", params).fetchone()[0]
         rows = db.execute(
-            f"SELECT {_STATUS_COLUMNS} FROM notifications" + where
-            + " ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?",
+            f"SELECT {columns} FROM {source}{where} ORDER BY {order} LIMIT ? OFFSET ?",
             (*params, page_size, (page - 1) * page_size),
         ).fetchall()
     return rows, total
+
+
+def notification_page(db, *, channel, status, page, page_size, error_code=None):
+    filters = dict(channel=channel, status=status, error_code=error_code)
+    return _filtered_page(db, "notifications", _STATUS_COLUMNS, "created_at DESC, id ASC",
+                          filters, page, page_size)
+
+
+def dead_letter_page(db, *, channel, reason, error_code, page, page_size):
+    filters = dict(channel=channel, reason=reason, error_code=error_code)
+    return _filtered_page(db, "dead_letters", "*", "final_sequence DESC",
+                          filters, page, page_size)

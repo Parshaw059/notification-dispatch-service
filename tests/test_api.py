@@ -24,6 +24,7 @@ class ApiCase(unittest.IsolatedAsyncioTestCase):
         self.auth = {"Authorization": f"Bearer {self.token}"}
         self.enterContext(patch.dict(os.environ, DISPATCH_TOKEN=self.token,
                                      DISPATCH_ACTOR="client:store", DISPATCH_DB=str(self.path)))
+        os.environ.pop("DISPATCH_REVIEW_TOKEN", None)
         with connect(self.path, "migrator") as db:
             migrate(db)
         self.app = create_app()

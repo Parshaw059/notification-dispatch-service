@@ -11,7 +11,7 @@ The target is a working, documented API by 30 December. Reserve 31 December for 
 | 25 Dec · complete | Implement a worker with atomic claims, lease recovery and a local test provider. | Run two workers against one due job. Verify one claim and recover a simulated abandoned lease. |
 | 26–27 Dec · holidays | Saturday and Sunday | No internship work scheduled. |
 | 28 Dec · Day 6 complete | Connect simulated email, SMS and WhatsApp delivery, add capped exponential retries and apply separate channel limits. | Check generated payloads and error handling. Fill the SMS limit and confirm other channels continue while waiting jobs keep their attempt counts. |
-| 29 Dec | Add dead-letter handling, authorized history access and failure filters. | Verify exhausted and permanent failures stop. Check actor, UTC time and before/after values for each transition. |
+| 29 Dec · Day 7 complete | Add dead-letter review, authorized history access and failure filters. | Verify exhausted and permanent failures stop. Check actor, UTC time and before/after values for each transition. |
 | 30 Dec | Finish integration tests and document every route with schemas, errors, pagination and authentication. | Run from a fresh checkout, compare all routes with the OpenAPI file and exercise the examples. |
 | 31 Dec | Record a short API walkthrough and review submission materials. | Show a template, a queued job, status, retry, throttling, a dead letter and audit history. Hide credentials and use fictional recipients. |
 | 1 Jan · due | Submit the GitHub repository link, API documentation link or file and short recording. | Verify reviewer access to all three items and retain the submission receipt. |
@@ -47,3 +47,7 @@ Implemented a background worker for the notification queue and tested it with a 
 ## Daily worksheet · 28 December
 
 Connected the background worker to separate email, SMS and WhatsApp adapters and tested personalized messages with a local simulator. Implemented capped exponential backoff for temporary delivery failures and independent per-channel rate limits across workers. Verified that a full SMS channel did not delay email or WhatsApp jobs or consume attempts for waiting messages. All 60 automated tests passed.
+
+## Daily worksheet · 29 December
+
+Added authenticated endpoints for reviewing dead-lettered notifications and each job’s audit history. Implemented filters for channel, failure reason and error code. Verified that permanent failures and exhausted retries stop processing, and that each event shows who changed the state, when it changed and the previous and new values. Confirmed the upgrade preserved existing failed jobs and their history. All 71 automated tests passed.

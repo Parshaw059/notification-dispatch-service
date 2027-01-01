@@ -35,12 +35,12 @@ def submit_notification(payload: NotificationCreate, db: Session = Depends(get_d
 
     if created or notification.status.value == "failed":
         try:
-            send_notification.delay(notification.id)
-            if notification.status.value == "failed":
-                notification.status = "queued"
+            if not created:
+                from app.models import NotificationStatus
+                notification.status = NotificationStatus.queued
                 notification.error_message = None
                 db.commit()
-                db.refresh(notification)
+            send_notification.delay(notification.id)
         except Exception as exc:
             from app.models import NotificationStatus
             notification.status = NotificationStatus.failed

@@ -5,3 +5,4 @@ pydantic-settings==2.8.1
 celery[redis]==5.4.0
 httpx==0.28.1
 pytest==8.3.5
+twilio==9.5.0

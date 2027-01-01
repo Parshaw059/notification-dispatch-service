@@ -93,3 +93,13 @@ def test_notification_can_be_retrieved(client):
 def test_unknown_notification_returns_404(client):
     response = client.get("/api/v1/notifications/9999")
     assert response.status_code == 404
+
+
+def test_reusing_idempotency_key_with_different_payload_returns_409(client):
+    first = client.post("/api/v1/notifications", json=payload())
+    second = client.post(
+        "/api/v1/notifications",
+        json=payload(message="A different message"),
+    )
+    assert first.status_code == 202
+    assert second.status_code == 409

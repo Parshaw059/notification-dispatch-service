@@ -11,6 +11,14 @@ def create_notification(db: Session, payload) -> tuple[Notification, bool]:
         Notification.idempotency_key == payload.idempotency_key
     ).first()
     if existing:
+        same_request = (
+            existing.channel == payload.channel
+            and existing.recipient == payload.recipient
+            and existing.subject == payload.subject
+            and existing.message == payload.message
+        )
+        if not same_request:
+            raise ValueError("Idempotency key was already used for a different notification.")
         return existing, False
 
     notification = Notification(

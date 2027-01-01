@@ -28,16 +28,27 @@ def health():
     status_code=status.HTTP_202_ACCEPTED,
 )
 def submit_notification(payload: NotificationCreate, db: Session = Depends(get_db)):
-    notification, created = create_notification(db, payload)
-    if created:
+    try:
+        notification, created = create_notification(db, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    if created or notification.status.value == "failed":
         try:
             send_notification.delay(notification.id)
+            if notification.status.value == "failed":
+                notification.status = "queued"
+                notification.error_message = None
+                db.commit()
+                db.refresh(notification)
         except Exception as exc:
+            from app.models import NotificationStatus
+            notification.status = NotificationStatus.failed
             notification.error_message = f"Queue submission failed: {str(exc)[:500]}"
             db.commit()
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Notification was saved but could not be queued. Retry with the same idempotency key.",
+                detail="Notification could not be queued. Retry with the same idempotency key.",
             ) from exc
 
     return {
